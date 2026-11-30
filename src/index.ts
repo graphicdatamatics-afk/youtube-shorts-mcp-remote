@@ -4,54 +4,38 @@ import { z } from "zod";
 
 function createServer() {
 	const server = new McpServer({
-		name: "Authless Calculator",
+		name: "YouTube Shorts Renderer",
 		version: "1.0.0",
 	});
 
 	server.registerTool(
-		"add",
-		{ inputSchema: z.object({ a: z.number(), b: z.number() }) },
-		async ({ a, b }) => ({
-			content: [{ type: "text", text: String(a + b) }],
-		}),
-	);
-
-	server.registerTool(
-		"calculate",
+		"render_short",
 		{
+			description:
+				"Start a YouTube Shorts render from a Hindi script. This test version verifies that ChatGPT can pass the script into the renderer workflow.",
 			inputSchema: z.object({
-				operation: z.enum(["add", "subtract", "multiply", "divide"]),
-				a: z.number(),
-				b: z.number(),
+				script: z.string().min(1),
 			}),
 		},
-		async ({ operation, a, b }) => {
-			let result: number;
-			switch (operation) {
-				case "add":
-					result = a + b;
-					break;
-				case "subtract":
-					result = a - b;
-					break;
-				case "multiply":
-					result = a * b;
-					break;
-				case "divide":
-					if (b === 0)
-						return {
-							content: [
-								{
-									type: "text",
-									text: "Error: Cannot divide by zero",
-								},
-							],
-						};
-					result = a / b;
-					break;
-			}
-			return { content: [{ type: "text", text: String(result) }] };
-		},
+		async ({ script }) => ({
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify(
+						{
+							status: "renderer_connected",
+							message:
+								"YouTube Shorts Renderer received the script successfully.",
+							script_received: script,
+							next_stage:
+								"Gemini Algieba narration, BGM, SFX, visuals, captions and MP4 rendering will be connected next.",
+						},
+						null,
+						2,
+					),
+				},
+			],
+		}),
 	);
 
 	return server;

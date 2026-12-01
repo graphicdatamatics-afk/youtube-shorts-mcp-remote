@@ -1,14 +1,22 @@
-/**
- * For more details on how to configure Wrangler, refer to:
- * https://developers.cloudflare.com/workers/wrangler/configuration/
- */
 {
-	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "youtube-shorts-mcp-remote",
-	"main": "src/index.ts",
-	"compatibility_date": "2026-07-02",
-	"compatibility_flags": ["nodejs_compat"],
-	"observability": {
-		"enabled": true,
-	},
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "youtube-shorts-mcp-remote",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "AUTH_SERVER_URL": "https://youtube-shorts-auth1.graphicdatamatics.workers.dev",
+    "MCP_SERVER_URL": "https://youtube-shorts-mcp-remote.graphicdatamatics.workers.dev/mcp"
+  },
+  "services": [
+    {
+      "binding": "AUTH_SERVER",
+      "service": "youtube-shorts-auth1"
+    }
+  ]
 }

@@ -1,69 +1,58 @@
 import {
-	OAuthResourceServer,
-	insufficientScope,
-	type AuthorizationServerBinding,
+  OAuthResourceServer,
+  insufficientScope,
+  type AuthorizationServerBinding,
 } from "@cloudflare/workers-oauth-provider";
 
 import { McpServer } from "@modelcontextprotocol/server";
-
 import {
-	createMcpHandler,
-	getMcpAuthContext,
+  createMcpHandler,
+  getMcpAuthContext,
 } from "agents/mcp/server";
-
 import { env } from "cloudflare:workers";
-
 import { z } from "zod";
 
+// =====================================================
+// TYPES
+// =====================================================
 
 type AuthProps = {
-	userId: string;
-	login: string;
+  userId: string;
+  login: string;
 };
-
 
 interface Env {
-	AUTH_SERVER:
-		AuthorizationServerBinding<AuthProps>;
-
-	AUTH_SERVER_URL: string;
-
-	MCP_SERVER_URL: string;
-
-	GEMINI_API_KEY: string;
+  AUTH_SERVER: AuthorizationServerBinding<AuthProps>;
+  AUTH_SERVER_URL: string;
+  MCP_SERVER_URL: string;
+  GEMINI_API_KEY: string;
 }
 
-
 type GeminiAudioBlock = {
-	type?: string;
-	data?: string;
-	mime_type?: string;
-	mimeType?: string;
+  type?: string;
+  data?: string;
+  mime_type?: string;
+  mimeType?: string;
 };
-
-
-type GeminiStep = {
-	type?: string;
-	content?: GeminiAudioBlock[];
-};
-
 
 type GeminiInteractionResponse = {
-	steps?: GeminiStep[];
-
-	error?: {
-		code?: number;
-		message?: string;
-		status?: string;
-	};
+  steps?: Array<{
+    type?: string;
+    content?: GeminiAudioBlock[];
+  }>;
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+  };
 };
 
+// =====================================================
+// FIXED CHANNEL VOICE
+// =====================================================
 
 const CHANNEL_VOICE = "Algieba";
-
-const TTS_MODEL =
-	"gemini-3.8-flash-tts";
-
+const TTS_MODEL = "gemini-3.8-flash-tts";
 const MAX_SCRIPT_CHARACTERS = 5000;
 
 const DEFAULT_VOICE_STYLE = `
@@ -86,444 +75,299 @@ Do not sound like a movie trailer.
 Do not add words that are not in the supplied script.
 `.trim();
 
+// =====================================================
+// AUTHENTICATED USER
+// =====================================================
 
-function getAuthenticatedUser():
-	AuthProps | undefined {
-	const auth =
-		getMcpAuthContext();
-
-	return auth?.props as
-		AuthProps | undefined;
+function getAuthenticatedUser(): AuthProps | undefined {
+  const auth = getMcpAuthContext();
+  return auth?.props as AuthProps | undefined;
 }
 
+// =====================================================
+// AUDIO RESPONSE
+// =====================================================
 
 function findLastAudioBlock(
-	response: GeminiInteractionResponse,
+  response: GeminiInteractionResponse
 ): GeminiAudioBlock | undefined {
-	const audioBlocks: GeminiAudioBlock[] = [];
+  const blocks: GeminiAudioBlock[] = [];
 
-	for (const step of response.steps ?? []) {
-		if (
-			step.type !==
-			"model_output"
-		) {
-			continue;
-		}
+  for (const step of response.steps ?? []) {
+    if (step.type !== "model_output") {
+      continue;
+    }
 
-		for (
-			const block of
-			step.content ?? []
-		) {
-			if (
-				block.type === "audio" &&
-				typeof block.data ===
-					"string" &&
-				block.data.length > 0
-			) {
-				audioBlocks.push(block);
-			}
-		}
-	}
+    for (const block of step.content ?? []) {
+      if (
+        block.type === "audio" &&
+        typeof block.data === "string" &&
+        block.data.length > 0
+      ) {
+        blocks.push(block);
+      }
+    }
+  }
 
-	return audioBlocks.at(-1);
+  return blocks.length
+    ? blocks[blocks.length - 1]
+    : undefined;
 }
 
+// =====================================================
+// GENERATE ALGIEBA NARRATION
+// =====================================================
 
 async function generateAlgiebaAudio(
-	workerEnv: Env,
-	script: string,
-	style: string,
-): Promise<{
-	data: string;
-	mimeType: string;
-}> {
-	if (!workerEnv.GEMINI_API_KEY) {
-		throw new Error(
-			"GEMINI_API_KEY is missing from the MCP Worker.",
-		);
-	}
+  workerEnv: Env,
+  script: string,
+  style: string
+): Promise<{ data: string; mimeType: string }> {
+  if (!workerEnv.GEMINI_API_KEY) {
+    throw new Error(
+      "GEMINI_API_KEY is missing from the MCP Worker."
+    );
+  }
 
-	const response = await fetch(
-		"https://generativelanguage.googleapis.com/v1beta/interactions",
-		{
-			method: "POST",
+  const response = await fetch(
+    "https://generativelanguage.googleapis.com/v1beta/interactions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": workerEnv.GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        model: TTS_MODEL,
+        input: [
+          {
+            type: "user_input",
+            content: [
+              {
+                type: "text",
+                text: script,
+                annotations: [
+                  {
+                    type: "speech_metadata",
+                    style,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        response_format: {
+          type: "audio",
+        },
+        generation_config: {
+          speech_config: [
+            {
+              voice: CHANNEL_VOICE,
+            },
+          ],
+        },
+      }),
+    }
+  );
 
-			headers: {
-				"Content-Type":
-					"application/json",
+  if (response.status === 429) {
+    throw new Error(
+      "Gemini quota or rate limit reached. No paid fallback."
+    );
+  }
 
-				"x-goog-api-key":
-					workerEnv.GEMINI_API_KEY,
-			},
+  if (!response.ok) {
+    throw new Error(
+      `Gemini request failed with HTTP ${response.status}.`
+    );
+  }
 
-			body: JSON.stringify({
-				model: TTS_MODEL,
+  const result =
+    (await response.json()) as GeminiInteractionResponse;
 
-				input: [
-					{
-						type: "user_input",
+  const audio = findLastAudioBlock(result);
 
-						content: [
-							{
-								type: "text",
+  if (!audio?.data) {
+    throw new Error(
+      "Gemini returned no usable audio block."
+    );
+  }
 
-								text: script,
-
-								annotations: [
-									{
-										type:
-											"speech_metadata",
-
-										style,
-									},
-								],
-							},
-						],
-					},
-				],
-
-				response_format: {
-					type: "audio",
-				},
-
-				generation_config: {
-					speech_config: [
-						{
-							voice:
-								CHANNEL_VOICE,
-						},
-					],
-				},
-			}),
-		},
-	);
-
-	const rawText =
-		await response.text();
-
-	let responseData:
-		GeminiInteractionResponse;
-
-	try {
-		responseData =
-			JSON.parse(rawText);
-	} catch {
-		throw new Error(
-			`Gemini returned a non-JSON response with HTTP ${response.status}.`,
-		);
-	}
-
-	if (!response.ok) {
-		const safeMessage =
-			responseData.error?.message ??
-			`Gemini request failed with HTTP ${response.status}.`;
-
-		if (response.status === 429) {
-			throw new Error(
-				"Gemini free quota or rate limit was reached. No paid fallback was used.",
-			);
-		}
-
-		throw new Error(safeMessage);
-	}
-
-	const audioBlock =
-		findLastAudioBlock(
-			responseData,
-		);
-
-	if (!audioBlock?.data) {
-		throw new Error(
-			"Gemini completed the request but returned no audio block.",
-		);
-	}
-
-	const mimeType =
-		audioBlock.mime_type ??
-		audioBlock.mimeType ??
-		"audio/wav";
-
-	return {
-		data: audioBlock.data,
-		mimeType,
-	};
+  return {
+    data: audio.data,
+    mimeType:
+      audio.mime_type ??
+      audio.mimeType ??
+      "audio/wav",
+  };
 }
 
+// =====================================================
+// MCP TOOLS
+// =====================================================
 
-function createServer(
-	workerEnv: Env,
-) {
-	const server = new McpServer({
-		name:
-			"YouTube Shorts Renderer",
+function createServer(workerEnv: Env) {
+  const server = new McpServer({
+    name: "YouTube Shorts Renderer",
+    version: "1.2.1",
+  });
 
-		version: "1.2.0",
-	});
+  server.registerTool(
+    "whoami",
+    {
+      description:
+        "Confirm the authenticated GitHub identity.",
+    },
+    async () => {
+      const user = getAuthenticatedUser();
 
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                authenticated: true,
+                github_user:
+                  user?.login ?? "authenticated-user",
+                user_id:
+                  user?.userId ?? "unknown",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
 
-	server.registerTool(
-		"whoami",
-		{
-			description:
-				"Confirm the authenticated GitHub identity connected to the private YouTube Shorts Renderer.",
-		},
+  server.registerTool(
+    "generate_algieba_voice",
+    {
+      description:
+        "Generate Hindi narration using the fixed Gemini Algieba channel voice.",
+      inputSchema: z.object({
+        script: z
+          .string()
+          .min(1)
+          .max(MAX_SCRIPT_CHARACTERS),
+        style: z
+          .string()
+          .max(1500)
+          .optional(),
+      }),
+    },
+    async ({ script, style }) => {
+      try {
+        const audio = await generateAlgiebaAudio(
+          workerEnv,
+          script.trim(),
+          style?.trim() || DEFAULT_VOICE_STYLE
+        );
 
-		async () => {
-			const user =
-				getAuthenticatedUser();
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                status: "audio_generated",
+                voice: CHANNEL_VOICE,
+                model: TTS_MODEL,
+                mime_type: audio.mimeType,
+                paid_fallback: false,
+              }),
+            },
+            {
+              type: "audio",
+              data: audio.data,
+              mimeType: audio.mimeType,
+            },
+          ],
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                status: "audio_generation_failed",
+                voice: CHANNEL_VOICE,
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : "Unknown Gemini error.",
+              }),
+            },
+          ],
+        };
+      }
+    }
+  );
 
-			return {
-				content: [
-					{
-						type: "text",
+  server.registerTool(
+    "render_short",
+    {
+      description:
+        "Receive a Hindi script for YouTube Shorts production. Full MP4 rendering is not yet connected.",
+      inputSchema: z.object({
+        script: z
+          .string()
+          .min(1)
+          .max(MAX_SCRIPT_CHARACTERS),
+      }),
+    },
+    async ({ script }) => ({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            status: "renderer_connected",
+            script_received: script,
+            voice: CHANNEL_VOICE,
+            video_rendering: "not_connected_yet",
+          }),
+        },
+      ],
+    })
+  );
 
-						text:
-							JSON.stringify(
-								{
-									authenticated:
-										true,
-
-									github_user:
-										user?.login ??
-										"authenticated-user",
-
-									user_id:
-										user?.userId ??
-										"unknown",
-								},
-								null,
-								2,
-							),
-					},
-				],
-			};
-		},
-	);
-
-
-	server.registerTool(
-		"generate_algieba_voice",
-		{
-			description:
-				"Generate the locked Hindi channel narration using Gemini Algieba. Returns WAV audio and never substitutes another voice.",
-
-			inputSchema: z.object({
-				script: z
-					.string()
-					.min(1)
-					.max(
-						MAX_SCRIPT_CHARACTERS,
-					),
-
-				style: z
-					.string()
-					.max(1500)
-					.optional(),
-			}),
-		},
-
-		async ({
-			script,
-			style,
-		}) => {
-			try {
-				const audio =
-					await generateAlgiebaAudio(
-						workerEnv,
-						script.trim(),
-						style?.trim() ||
-							DEFAULT_VOICE_STYLE,
-					);
-
-				return {
-					content: [
-						{
-							type: "text",
-
-							text:
-								JSON.stringify(
-									{
-										status:
-											"audio_generated",
-
-										model:
-											TTS_MODEL,
-
-										voice:
-											CHANNEL_VOICE,
-
-										mime_type:
-											audio.mimeType,
-
-										paid_fallback:
-											false,
-									},
-									null,
-									2,
-								),
-						},
-
-						{
-							type: "audio",
-
-							data:
-								audio.data,
-
-							mimeType:
-								audio.mimeType,
-						},
-					],
-				};
-			} catch (error) {
-				const message =
-					error instanceof Error
-						? error.message
-						: "Unknown Gemini TTS error.";
-
-				return {
-					isError: true,
-
-					content: [
-						{
-							type: "text",
-
-							text:
-								JSON.stringify(
-									{
-										status:
-											"audio_generation_failed",
-
-										voice:
-											CHANNEL_VOICE,
-
-										paid_fallback:
-											false,
-
-										error:
-											message,
-									},
-									null,
-									2,
-								),
-						},
-					],
-				};
-			}
-		},
-	);
-
-
-	server.registerTool(
-		"render_short",
-		{
-			description:
-				"Receive a Hindi script for the protected YouTube Shorts production workflow. Video rendering is not connected yet.",
-
-			inputSchema: z.object({
-				script: z
-					.string()
-					.min(1)
-					.max(
-						MAX_SCRIPT_CHARACTERS,
-					),
-			}),
-		},
-
-		async ({ script }) => {
-			const user =
-				getAuthenticatedUser();
-
-			return {
-				content: [
-					{
-						type: "text",
-
-						text:
-							JSON.stringify(
-								{
-									status:
-										"renderer_connected",
-
-									authenticated:
-										true,
-
-									github_user:
-										user?.login ??
-										"authenticated-user",
-
-									script_received:
-										script,
-
-									algieba_tool:
-										"generate_algieba_voice",
-
-									video_rendering:
-										"not_connected_yet",
-								},
-								null,
-								2,
-							),
-					},
-				],
-			};
-		},
-	);
-
-
-	return server;
+  return server;
 }
 
+// =====================================================
+// MCP HANDLER
+// =====================================================
 
-const mcpHandler =
-	createMcpHandler(
-		() => createServer(env),
-	);
+// Explicit assertion fixes the reported mismatch
+// between generated Cloudflare.Env and the local Env.
+const mcpHandler = createMcpHandler(
+  () => createServer(env as Env)
+);
 
+// =====================================================
+// OAUTH RESOURCE SERVER
+// =====================================================
 
-export default new OAuthResourceServer<
-	Env,
-	AuthProps
->({
-	resourceMetadata: {
-		resource:
-			env.MCP_SERVER_URL,
+export default new OAuthResourceServer<Env, AuthProps>({
+  resourceMetadata: {
+    resource: env.MCP_SERVER_URL,
+    authorization_servers: [env.AUTH_SERVER_URL],
+  },
 
-		authorization_servers: [
-			env.AUTH_SERVER_URL,
-		],
-	},
+  requiredScopes: ["mcp:read"],
 
-	requiredScopes: [
-		"mcp:read",
-	],
+  validateToken: (workerEnv) =>
+    workerEnv.AUTH_SERVER.validateToken,
 
-	validateToken:
-		(workerEnv) =>
-			workerEnv.AUTH_SERVER
-				.validateToken,
+  handler: {
+    fetch(request, workerEnv, ctx) {
+      if (!ctx.auth.scope.includes("mcp:read")) {
+        return insufficientScope(ctx.auth, ["mcp:read"]);
+      }
 
-	handler: {
-		fetch(
-			request,
-			workerEnv,
-			ctx,
-		) {
-			if (
-				!ctx.auth.scope.includes(
-					"mcp:read",
-				)
-			) {
-				return insufficientScope(
-					ctx.auth,
-					["mcp:read"],
-				);
-			}
-
-			return mcpHandler(
-				request,
-				workerEnv,
-				ctx,
-			);
-		},
-	},
+      return mcpHandler(request, workerEnv, ctx);
+    },
+  },
 });

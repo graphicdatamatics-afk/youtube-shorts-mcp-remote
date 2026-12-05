@@ -5,15 +5,17 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 
 import { McpServer } from "@modelcontextprotocol/server";
+
 import {
   createMcpHandler,
   getMcpAuthContext,
 } from "agents/mcp/server";
+
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 
 // =====================================================
-// TYPES
+// ENVIRONMENT TYPES
 // =====================================================
 
 type AuthProps = {
@@ -28,6 +30,10 @@ interface Env {
   GEMINI_API_KEY: string;
 }
 
+// =====================================================
+// GEMINI RESPONSE TYPES
+// =====================================================
+
 type GeminiAudioBlock = {
   type?: string;
   data?: string;
@@ -40,6 +46,7 @@ type GeminiInteractionResponse = {
     type?: string;
     content?: GeminiAudioBlock[];
   }>;
+
   error?: {
     code?: number;
     message?: string;
@@ -64,6 +71,7 @@ but remain conversational rather than theatrical.
 
 Begin the opening line with immediate curiosity.
 Use deliberate pauses around important revelations.
+
 Maintain clear Hindi pronunciation and steady pacing.
 
 Pronounce Indian names and Sanskrit-derived terms
@@ -81,11 +89,12 @@ Do not add words that are not in the supplied script.
 
 function getAuthenticatedUser(): AuthProps | undefined {
   const auth = getMcpAuthContext();
+
   return auth?.props as AuthProps | undefined;
 }
 
 // =====================================================
-// AUDIO RESPONSE
+// EXTRACT GEMINI AUDIO
 // =====================================================
 
 function findLastAudioBlock(
@@ -109,20 +118,23 @@ function findLastAudioBlock(
     }
   }
 
-  return blocks.length
+  return blocks.length > 0
     ? blocks[blocks.length - 1]
     : undefined;
 }
 
 // =====================================================
-// GENERATE ALGIEBA NARRATION
+// GENERATE GEMINI ALGIEBA AUDIO
 // =====================================================
 
 async function generateAlgiebaAudio(
   workerEnv: Env,
   script: string,
   style: string
-): Promise<{ data: string; mimeType: string }> {
+): Promise<{
+  data: string;
+  mimeType: string;
+}> {
   if (!workerEnv.GEMINI_API_KEY) {
     throw new Error(
       "GEMINI_API_KEY is missing from the MCP Worker."
@@ -133,19 +145,24 @@ async function generateAlgiebaAudio(
     "https://generativelanguage.googleapis.com/v1beta/interactions",
     {
       method: "POST",
+
       headers: {
         "Content-Type": "application/json",
         "x-goog-api-key": workerEnv.GEMINI_API_KEY,
       },
+
       body: JSON.stringify({
         model: TTS_MODEL,
+
         input: [
           {
             type: "user_input",
+
             content: [
               {
                 type: "text",
                 text: script,
+
                 annotations: [
                   {
                     type: "speech_metadata",
@@ -156,9 +173,11 @@ async function generateAlgiebaAudio(
             ],
           },
         ],
+
         response_format: {
           type: "audio",
         },
+
         generation_config: {
           speech_config: [
             {
@@ -172,7 +191,7 @@ async function generateAlgiebaAudio(
 
   if (response.status === 429) {
     throw new Error(
-      "Gemini quota or rate limit reached. No paid fallback."
+      "Gemini quota or rate limit reached. No paid fallback was used."
     );
   }
 
@@ -195,6 +214,7 @@ async function generateAlgiebaAudio(
 
   return {
     data: audio.data,
+
     mimeType:
       audio.mime_type ??
       audio.mimeType ??
@@ -203,21 +223,26 @@ async function generateAlgiebaAudio(
 }
 
 // =====================================================
-// MCP TOOLS
+// MCP SERVER
 // =====================================================
 
 function createServer(workerEnv: Env) {
   const server = new McpServer({
     name: "YouTube Shorts Renderer",
-    version: "1.2.1",
+    version: "1.2.2",
   });
+
+  // ---------------------------------------------------
+  // TOOL 1: WHOAMI
+  // ---------------------------------------------------
 
   server.registerTool(
     "whoami",
     {
       description:
-        "Confirm the authenticated GitHub identity.",
+        "Confirm the authenticated GitHub identity connected to the private YouTube Shorts Renderer.",
     },
+
     async () => {
       const user = getAuthenticatedUser();
 
@@ -225,11 +250,14 @@ function createServer(workerEnv: Env) {
         content: [
           {
             type: "text",
+
             text: JSON.stringify(
               {
                 authenticated: true,
+
                 github_user:
                   user?.login ?? "authenticated-user",
+
                 user_id:
                   user?.userId ?? "unknown",
               },
@@ -242,22 +270,29 @@ function createServer(workerEnv: Env) {
     }
   );
 
+  // ---------------------------------------------------
+  // TOOL 2: GEMINI ALGIEBA
+  // ---------------------------------------------------
+
   server.registerTool(
     "generate_algieba_voice",
     {
       description:
-        "Generate Hindi narration using the fixed Gemini Algieba channel voice.",
+        "Generate Hindi narration using the channel's fixed Gemini Algieba voice. Never substitute another voice.",
+
       inputSchema: z.object({
         script: z
           .string()
           .min(1)
           .max(MAX_SCRIPT_CHARACTERS),
+
         style: z
           .string()
           .max(1500)
           .optional(),
       }),
     },
+
     async ({ script, style }) => {
       try {
         const audio = await generateAlgiebaAudio(
@@ -270,14 +305,20 @@ function createServer(workerEnv: Env) {
           content: [
             {
               type: "text",
-              text: JSON.stringify({
-                status: "audio_generated",
-                voice: CHANNEL_VOICE,
-                model: TTS_MODEL,
-                mime_type: audio.mimeType,
-                paid_fallback: false,
-              }),
+
+              text: JSON.stringify(
+                {
+                  status: "audio_generated",
+                  voice: CHANNEL_VOICE,
+                  model: TTS_MODEL,
+                  mime_type: audio.mimeType,
+                  paid_fallback: false,
+                },
+                null,
+                2
+              ),
             },
+
             {
               type: "audio",
               data: audio.data,
@@ -288,17 +329,24 @@ function createServer(workerEnv: Env) {
       } catch (error) {
         return {
           isError: true,
+
           content: [
             {
               type: "text",
-              text: JSON.stringify({
-                status: "audio_generation_failed",
-                voice: CHANNEL_VOICE,
-                error:
-                  error instanceof Error
-                    ? error.message
-                    : "Unknown Gemini error.",
-              }),
+
+              text: JSON.stringify(
+                {
+                  status: "audio_generation_failed",
+                  voice: CHANNEL_VOICE,
+
+                  error:
+                    error instanceof Error
+                      ? error.message
+                      : "Unknown Gemini error.",
+                },
+                null,
+                2
+              ),
             },
           ],
         };
@@ -306,11 +354,16 @@ function createServer(workerEnv: Env) {
     }
   );
 
+  // ---------------------------------------------------
+  // TOOL 3: RENDER SHORT
+  // ---------------------------------------------------
+
   server.registerTool(
     "render_short",
     {
       description:
-        "Receive a Hindi script for YouTube Shorts production. Full MP4 rendering is not yet connected.",
+        "Receive a Hindi script for the YouTube Shorts production workflow. Full MP4 rendering is not yet connected.",
+
       inputSchema: z.object({
         script: z
           .string()
@@ -318,19 +371,39 @@ function createServer(workerEnv: Env) {
           .max(MAX_SCRIPT_CHARACTERS),
       }),
     },
-    async ({ script }) => ({
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify({
-            status: "renderer_connected",
-            script_received: script,
-            voice: CHANNEL_VOICE,
-            video_rendering: "not_connected_yet",
-          }),
-        },
-      ],
-    })
+
+    async ({ script }) => {
+      const user = getAuthenticatedUser();
+
+      return {
+        content: [
+          {
+            type: "text",
+
+            text: JSON.stringify(
+              {
+                status: "renderer_connected",
+
+                authenticated: true,
+
+                github_user:
+                  user?.login ?? "authenticated-user",
+
+                script_received: script,
+
+                algieba_tool:
+                  "generate_algieba_voice",
+
+                video_rendering:
+                  "not_connected_yet",
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
   );
 
   return server;
@@ -340,10 +413,12 @@ function createServer(workerEnv: Env) {
 // MCP HANDLER
 // =====================================================
 
-// Explicit assertion fixes the reported mismatch
-// between generated Cloudflare.Env and the local Env.
+// TypeScript correction:
+// Cloudflare.Env is explicitly converted through
+// unknown before being treated as the local Env type.
+
 const mcpHandler = createMcpHandler(
-  () => createServer(env as Env)
+  () => createServer(env as unknown as Env)
 );
 
 // =====================================================
@@ -353,7 +428,10 @@ const mcpHandler = createMcpHandler(
 export default new OAuthResourceServer<Env, AuthProps>({
   resourceMetadata: {
     resource: env.MCP_SERVER_URL,
-    authorization_servers: [env.AUTH_SERVER_URL],
+
+    authorization_servers: [
+      env.AUTH_SERVER_URL,
+    ],
   },
 
   requiredScopes: ["mcp:read"],
@@ -364,10 +442,17 @@ export default new OAuthResourceServer<Env, AuthProps>({
   handler: {
     fetch(request, workerEnv, ctx) {
       if (!ctx.auth.scope.includes("mcp:read")) {
-        return insufficientScope(ctx.auth, ["mcp:read"]);
+        return insufficientScope(
+          ctx.auth,
+          ["mcp:read"]
+        );
       }
 
-      return mcpHandler(request, workerEnv, ctx);
+      return mcpHandler(
+        request,
+        workerEnv,
+        ctx
+      );
     },
   },
 });

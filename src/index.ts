@@ -2,15 +2,28 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 
+// =====================================================
+// ENVIRONMENT
+// =====================================================
+
 interface WorkerEnv {
   GEMINI_API_KEY: string;
   MCP_ACCESS_TOKEN: string;
 }
 
+// =====================================================
+// CHANNEL SETTINGS
+// =====================================================
+
 const CHANNEL_VOICE = "Algieba";
+
 const TTS_MODEL = "gemini-3.8-flash-tts";
+
 const MAX_SCRIPT_CHARACTERS = 5000;
+
 const MAX_AUDIO_BYTES = 8_000_000;
+
+const MAX_REQUEST_BYTES = 12_000;
 
 const DEFAULT_VOICE_STYLE = `
 Indian Hindi storyteller with a warm, rich,
@@ -20,14 +33,21 @@ Use a devotional and cinematic storytelling tone,
 but remain conversational rather than theatrical.
 
 Begin with curiosity and controlled energy.
+
 Use natural pauses around important revelations.
+
 Maintain clear Hindi pronunciation.
+
 Pronounce Indian names and Sanskrit-derived terms carefully.
 
 Do not shout.
 Do not sound like a newsreader.
 Do not add words to the supplied script.
 `.trim();
+
+// =====================================================
+// TYPES
+// =====================================================
 
 type AudioBlock = {
   type?: string;
@@ -51,7 +71,14 @@ type GeminiResponse = {
   error?: {
     code?: number;
     message?: string;
+    status?: string;
   };
+};
+
+type AudioResult = {
+  data: string;
+  mimeType: string;
+  byteCount: number;
 };
 
 // =====================================================
@@ -75,14 +102,18 @@ async function validateBearerToken(
   request: Request,
   expectedToken: string
 ): Promise<boolean> {
-  if (!expectedToken) return false;
+  if (!expectedToken) {
+    return false;
+  }
 
   const authorization =
     request.headers.get("Authorization") ?? "";
 
   const match = /^Bearer ([^\s]+)$/.exec(authorization);
 
-  if (!match) return false;
+  if (!match) {
+    return false;
+  }
 
   const [provided, expected] = await Promise.all([
     hashToken(match[1]),
@@ -99,16 +130,13 @@ async function validateBearerToken(
 }
 
 // =====================================================
-// AUDIO VALIDATION
+// AUDIO EXTRACTION
 // =====================================================
 
 function extractAudio(
   result: GeminiResponse
 ): AudioBlock | undefined {
-  if (
-    result.output_audio?.data &&
-    result.output_audio.data.length > 0
-  ) {
+  if (result.output_audio?.data) {
     return {
       type: "audio",
       data: result.output_audio.data,
@@ -121,7 +149,9 @@ function extractAudio(
   const blocks: AudioBlock[] = [];
 
   for (const step of result.steps ?? []) {
-    if (step.type !== "model_output") continue;
+    if (step.type !== "model_output") {
+      continue;
+    }
 
     for (const block of step.content ?? []) {
       if (
@@ -139,41 +169,69 @@ function extractAudio(
     : undefined;
 }
 
-function decodedAudioBytes(base64: string): number {
+// =====================================================
+// BASE64 DECODING
+// =====================================================
+
+function decodeBase64(
+  base64: string
+): Uint8Array {
   const clean = base64.replace(/\s/g, "");
+
+  if (
+    !clean ||
+    clean.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)
+  ) {
+    throw new Error("Invalid base64 audio.");
+  }
 
   const padding =
     clean.endsWith("==") ? 2 :
     clean.endsWith("=") ? 1 : 0;
 
-  return Math.floor(clean.length * 3 / 4) - padding;
-}
+  const byteCount =
+    clean.length / 4 * 3 - padding;
 
-function validateAudio(
-  data: string,
-  mimeType: string
-): number {
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-    throw new Error("Gemini audio is not valid base64.");
-  }
-
-  const byteCount = decodedAudioBytes(data);
-
-  if (byteCount <= 44) {
-    throw new Error("Gemini audio is empty or incomplete.");
-  }
-
-  if (byteCount > MAX_AUDIO_BYTES) {
-    throw new Error("Gemini audio exceeds the size limit.");
-  }
-
-  if (!mimeType.startsWith("audio/")) {
+  if (
+    byteCount <= 44 ||
+    byteCount > MAX_AUDIO_BYTES
+  ) {
     throw new Error(
-      `Unexpected audio MIME type: ${mimeType}`
+      "Audio is empty or exceeds the size limit."
     );
   }
 
-  return byteCount;
+  const binary = atob(clean);
+
+  const bytes = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
+  return bytes;
+}
+
+// =====================================================
+// WAV VALIDATION
+// =====================================================
+
+function isWav(
+  bytes: Uint8Array
+): boolean {
+  if (bytes.length < 44) {
+    return false;
+  }
+
+  const header = new TextDecoder("ascii").decode(
+    bytes.subarray(0, 12)
+  );
+
+  return (
+    header.startsWith("RIFF") &&
+    header.slice(8, 12) === "WAVE"
+  );
 }
 
 // =====================================================
@@ -184,13 +242,11 @@ async function generateAlgiebaAudio(
   env: WorkerEnv,
   script: string,
   style: string
-): Promise<{
-  data: string;
-  mimeType: string;
-  byteCount: number;
-}> {
+): Promise<AudioResult> {
   if (!env.GEMINI_API_KEY) {
-    throw new Error("GEMINI_API_KEY is not configured.");
+    throw new Error(
+      "GEMINI_API_KEY is not configured."
+    );
   }
 
   const response = await fetch(
@@ -209,10 +265,12 @@ async function generateAlgiebaAudio(
         input: [
           {
             type: "user_input",
+
             content: [
               {
                 type: "text",
                 text: script,
+
                 annotations: [
                   {
                     type: "speech_metadata",
@@ -241,13 +299,13 @@ async function generateAlgiebaAudio(
 
   if (response.status === 429) {
     throw new Error(
-      "Gemini quota or rate limit reached. No fallback attempted."
+      "Gemini quota or rate limit reached."
     );
   }
 
   if (!response.ok) {
     throw new Error(
-      `Gemini request failed with HTTP ${response.status}.`
+      `Gemini request failed: HTTP ${response.status}.`
     );
   }
 
@@ -267,16 +325,182 @@ async function generateAlgiebaAudio(
     audio.mimeType ??
     "audio/wav";
 
-  const byteCount = validateAudio(
-    audio.data,
-    mimeType
-  );
+  if (!mimeType.startsWith("audio/")) {
+    throw new Error(
+      "Gemini returned an unexpected MIME type."
+    );
+  }
+
+  const bytes = decodeBase64(audio.data);
+
+  if (!isWav(bytes)) {
+    throw new Error(
+      "Gemini output is not a valid WAV container."
+    );
+  }
 
   return {
     data: audio.data,
-    mimeType,
-    byteCount,
+    mimeType: "audio/wav",
+    byteCount: bytes.length,
   };
+}
+
+// =====================================================
+// DIRECT WAV DOWNLOAD ENDPOINT
+// =====================================================
+
+async function handleAudioDownload(
+  request: Request,
+  env: WorkerEnv
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response(
+      "Method not allowed.",
+      {
+        status: 405,
+        headers: {
+          Allow: "POST",
+        },
+      }
+    );
+  }
+
+  const contentType =
+    request.headers.get("Content-Type") ?? "";
+
+  if (
+    !contentType.toLowerCase().includes(
+      "application/json"
+    )
+  ) {
+    return new Response(
+      "Content-Type must be application/json.",
+      { status: 415 }
+    );
+  }
+
+  const contentLength = Number(
+    request.headers.get("Content-Length") ?? 0
+  );
+
+  if (contentLength > MAX_REQUEST_BYTES) {
+    return new Response(
+      "Request body too large.",
+      { status: 413 }
+    );
+  }
+
+  let payload: unknown;
+
+  try {
+    const raw = await request.text();
+
+    if (raw.length > MAX_REQUEST_BYTES) {
+      return new Response(
+        "Request body too large.",
+        { status: 413 }
+      );
+    }
+
+    payload = JSON.parse(raw);
+  } catch {
+    return new Response(
+      "Invalid JSON request.",
+      { status: 400 }
+    );
+  }
+
+  const schema = z.object({
+    script: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_SCRIPT_CHARACTERS),
+
+    style: z
+      .string()
+      .max(1500)
+      .optional(),
+  });
+
+  const parsed = schema.safeParse(payload);
+
+  if (!parsed.success) {
+    return new Response(
+      "Invalid script or style.",
+      { status: 400 }
+    );
+  }
+
+  try {
+    const audio = await generateAlgiebaAudio(
+      env,
+      parsed.data.script,
+      parsed.data.style?.trim() ||
+        DEFAULT_VOICE_STYLE
+    );
+
+    const bytes = decodeBase64(audio.data);
+
+    const responseBytes = new Uint8Array(bytes);
+
+    return new Response(responseBytes.buffer, {
+      status: 200,
+
+      headers: {
+        "Content-Type": "audio/wav",
+
+        "Content-Disposition":
+          'attachment; filename="algieba_narration.wav"',
+
+        "Content-Length":
+          String(responseBytes.length),
+
+        "Cache-Control":
+          "no-store",
+
+        "X-Content-Type-Options":
+          "nosniff",
+
+        "X-Channel-Voice":
+          CHANNEL_VOICE,
+
+        "Access-Control-Expose-Headers":
+          "Content-Disposition, X-Channel-Voice",
+      },
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Unknown audio generation error.";
+
+    const status =
+      message.includes("quota") ||
+      message.includes("rate limit")
+        ? 429
+        : 502;
+
+    return new Response(
+      JSON.stringify({
+        status: "audio_generation_failed",
+        voice: CHANNEL_VOICE,
+        error: message,
+      }),
+      {
+        status,
+
+        headers: {
+          "Content-Type":
+            "application/json",
+
+          "Cache-Control":
+            "no-store",
+        },
+      }
+    );
+  }
 }
 
 // =====================================================
@@ -286,8 +510,12 @@ async function generateAlgiebaAudio(
 function createServer(env: WorkerEnv) {
   const server = new McpServer({
     name: "YouTube Shorts Renderer",
-    version: "2.1.0",
+    version: "2.2.0",
   });
+
+  // ---------------------------------------------------
+  // CONNECTION TEST
+  // ---------------------------------------------------
 
   server.registerTool(
     "connection_test",
@@ -295,26 +523,44 @@ function createServer(env: WorkerEnv) {
       description:
         "Verify authenticated access to the YouTube Shorts MCP.",
     },
+
     async () => ({
       content: [
         {
           type: "text",
+
           text: JSON.stringify({
             status: "connected",
-            authentication: "bearer_token",
-            channel_voice: CHANNEL_VOICE,
-            voice_tool_registered: true,
+
+            authentication:
+              "bearer_token",
+
+            channel_voice:
+              CHANNEL_VOICE,
+
+            audio_download_endpoint:
+              "/audio/generate",
+
+            download_method:
+              "POST",
+
+            video_rendering:
+              "not_connected_yet",
           }),
         },
       ],
     })
   );
 
+  // ---------------------------------------------------
+  // GEMINI ALGIEBA VOICE
+  // ---------------------------------------------------
+
   server.registerTool(
     "generate_algieba_voice",
     {
       description:
-        "Generate Gemini Algieba Hindi narration and return verified audio data and metadata. Do not report success without audio.",
+        "Generate Hindi narration using the fixed Gemini Algieba voice.",
 
       inputSchema: z.object({
         script: z
@@ -335,28 +581,41 @@ function createServer(env: WorkerEnv) {
         const audio = await generateAlgiebaAudio(
           env,
           script,
-          style?.trim() || DEFAULT_VOICE_STYLE
+          style?.trim() ||
+            DEFAULT_VOICE_STYLE
         );
 
         return {
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  status: "audio_generated",
-                  voice: CHANNEL_VOICE,
-                  model: TTS_MODEL,
-                  mime_type: audio.mimeType,
-                  audio_bytes: audio.byteCount,
-                  audio_content_included: true,
-                  downloadable_url: null,
-                  alternative_voice_used: false,
-                },
-                null,
-                2
-              ),
+
+              text: JSON.stringify({
+                status: "audio_generated",
+
+                voice: CHANNEL_VOICE,
+
+                model: TTS_MODEL,
+
+                mime_type: audio.mimeType,
+
+                audio_bytes:
+                  audio.byteCount,
+
+                audio_content_included:
+                  true,
+
+                downloadable_url:
+                  null,
+
+                direct_download_endpoint:
+                  "/audio/generate",
+
+                alternative_voice_used:
+                  false,
+              }),
             },
+
             {
               type: "audio",
               data: audio.data,
@@ -367,22 +626,23 @@ function createServer(env: WorkerEnv) {
       } catch (error) {
         return {
           isError: true,
+
           content: [
             {
               type: "text",
-              text: JSON.stringify(
-                {
-                  status: "audio_generation_failed",
-                  voice: CHANNEL_VOICE,
-                  audio_content_included: false,
-                  error:
-                    error instanceof Error
-                      ? error.message
-                      : "Unknown audio generation error.",
-                },
-                null,
-                2
-              ),
+
+              text: JSON.stringify({
+                status:
+                  "audio_generation_failed",
+
+                voice:
+                  CHANNEL_VOICE,
+
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : "Unknown Gemini error.",
+              }),
             },
           ],
         };
@@ -390,11 +650,15 @@ function createServer(env: WorkerEnv) {
     }
   );
 
+  // ---------------------------------------------------
+  // RENDER SHORT
+  // ---------------------------------------------------
+
   server.registerTool(
     "render_short",
     {
       description:
-        "Receive a Hindi script for YouTube Shorts production. MP4 rendering is not yet connected.",
+        "Receive a Hindi script for YouTube Shorts production. Full MP4 rendering is not yet connected.",
 
       inputSchema: z.object({
         script: z
@@ -409,12 +673,20 @@ function createServer(env: WorkerEnv) {
       content: [
         {
           type: "text",
+
           text: JSON.stringify({
             status: "renderer_connected",
+
             script_received: script,
-            channel_voice: CHANNEL_VOICE,
-            audio_tool: "generate_algieba_voice",
-            video_rendering: "not_connected_yet",
+
+            channel_voice:
+              CHANNEL_VOICE,
+
+            audio_download_endpoint:
+              "/audio/generate",
+
+            video_rendering:
+              "not_connected_yet",
           }),
         },
       ],
@@ -437,36 +709,68 @@ export default {
     if (!env.MCP_ACCESS_TOKEN) {
       return new Response(
         "Server authentication is not configured.",
-        { status: 503 }
-      );
-    }
-
-    const authenticated = await validateBearerToken(
-      request,
-      env.MCP_ACCESS_TOKEN
-    );
-
-    if (!authenticated) {
-      return new Response(
-        "Unauthorized",
         {
-          status: 401,
+          status: 503,
           headers: {
-            "WWW-Authenticate":
-              'Bearer realm="youtube-shorts-renderer"',
             "Cache-Control": "no-store",
           },
         }
       );
     }
 
-    const handler = createMcpHandler(
-      () => createServer(env),
-      {
-        responseMode: "json",
-      }
-    );
+    const authenticated =
+      await validateBearerToken(
+        request,
+        env.MCP_ACCESS_TOKEN
+      );
 
-    return handler(request, env, ctx);
+    if (!authenticated) {
+      return new Response(
+        "Unauthorized",
+        {
+          status: 401,
+
+          headers: {
+            "WWW-Authenticate":
+              'Bearer realm="youtube-shorts-renderer"',
+
+            "Cache-Control":
+              "no-store",
+          },
+        }
+      );
+    }
+
+    const pathname =
+      new URL(request.url).pathname;
+
+    // Direct WAV endpoint.
+    if (pathname === "/audio/generate") {
+      return handleAudioDownload(
+        request,
+        env
+      );
+    }
+
+    // Existing MCP endpoint.
+    if (pathname === "/mcp") {
+      const handler = createMcpHandler(
+        () => createServer(env),
+        {
+          responseMode: "json",
+        }
+      );
+
+      return handler(
+        request,
+        env,
+        ctx
+      );
+    }
+
+    return new Response(
+      "Not found.",
+      { status: 404 }
+    );
   },
 } satisfies ExportedHandler<WorkerEnv>;
